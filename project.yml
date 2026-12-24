@@ -1,15 +1,16 @@
 name: vpnman
 options:
   bundleIdPrefix: com.ubahwin
-  developmentLanguage: ru
+  developmentLanguage: en
 targets:
   vpnman:
     type: application
     platform: macOS
-    sources: 
+    sources:
         - path: VPNMan
     deploymentTarget: 13.0
     settings:
         base:
           INFOPLIST_FILE: VPNMan/Resources/Info.plist
-  
+          MARKETING_VERSION: "1.1.0"
+          CURRENT_PROJECT_VERSION: "2"

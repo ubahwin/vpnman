@@ -1,219 +1,173 @@
-import Cocoa
-import Combine
+import AppKit
+import OSLog
 import ServiceManagement
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
-
-    // MARK: – UI
-
-    var statusItem: NSStatusItem?
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
-    private let launchAtLoginItem: NSMenuItem = .init(
-        title: "Launch at Login",
-        action: #selector(launchAtLogin(_:)),
-        keyEquivalent: ""
-    )
-
-    // MARK: – Properties
-
-    private let vpnConfigs = CurrentValueSubject<[VPNConfiguration], Never>([])
-    private var cancellables: Set<AnyCancellable> = []
-
-    private let launchAtLoginKey = "launchAtLogin"
-    private var launchAtLogin: Bool = false
-
-    // MARK: – Life Cycle
+    private let otherItem = NSMenuItem(title: "More", action: nil, keyEquivalent: "")
+    private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+    private let quitItem = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "VPNMan", category: "VPN")
+    private var statusItem: NSStatusItem?
+    private var configurations: [VPNConfiguration]?
+    private var pollingTask: Task<Void, Never>?
+    private var refreshTask: Task<Void, Never>?
+    private var isSwitching = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setupStatusItem()
-        bind()
-        loadVpnConfigs()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        setupOtherMenu()
+        quitItem.target = NSApp
+        menu.addItem(otherItem)
+        menu.addItem(quitItem)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem?.menu = menu
+        updateIcon()
 
-        launchAtLogin = UserDefaults.standard.bool(forKey: launchAtLoginKey)
+        pollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.refresh()
+                try? await Task.sleep(for: .seconds(2), tolerance: .milliseconds(200))
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        UserDefaults.standard.set(launchAtLogin, forKey: launchAtLoginKey)
+        pollingTask?.cancel()
     }
 
-    private func bind() {
-        vpnConfigs.sink { configs in
-            Task { @MainActor in
-                self.setupTray(from: configs)
+    private func setupOtherMenu() {
+        let submenu = NSMenu(title: otherItem.title)
+        submenu.autoenablesItems = false
+        for service in IPService.allCases {
+            let button = IPCheckButton(service: service)
+            let item = NSMenuItem(title: button.title, action: nil, keyEquivalent: "")
+            item.view = button
+            submenu.addItem(item)
+        }
+        submenu.addItem(.separator())
+        loginItem.target = self
+        submenu.addItem(loginItem)
+        otherItem.submenu = submenu
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refresh()
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+
+        // Keep the menu height stable while AppKit tracks the open menu.
+        menu.removeAllItems()
+
+        if let configurations, !configurations.isEmpty {
+            for configuration in configurations {
+                let item = NSMenuItem(title: configuration.name, action: #selector(toggleVPN(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = configuration.id
+                menu.addItem(item)
             }
-        }
-        .store(in: &cancellables)
-    }
-
-    // MARK: – Setup UI
-
-    private func setupStatusItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem?.button?.image = NSImage(systemSymbolName: "circle", accessibilityDescription: "Tray Icon")
-        launchAtLoginItem.state = UserDefaults.standard.bool(forKey: launchAtLoginKey) ? .on : .off
-
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(launchAtLoginItem)
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-
-        statusItem?.menu = menu
-    }
-
-    @MainActor
-    private func setupTray(from configs: [VPNConfiguration]) {
-        if configs.first(where: { $0.isConnected }) != nil {
-            Task { await changeIcon(toOn: true) }
+        } else {
+            let title = configurations == nil ? "VPN status unavailable" : "No VPN configurations"
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
         }
 
-        for vpnConfig in configs {
-            let menuItem = NSMenuItem()
-            menuItem.title = vpnConfig.name
-            menuItem.state = vpnConfig.isConnected ? .on : .off
-            menuItem.action = #selector(vpnMenuItemTapped(_:))
-            menuItem.isEnabled = true
-            menuItem.target = self
-            menuItem.representedObject = vpnConfig
-            menu.insertItem(menuItem, at: 0)
-        }
+        menu.addItem(.separator())
+        menu.addItem(otherItem)
+        menu.addItem(.separator())
+        menu.addItem(quitItem)
+        updateVPNItems()
     }
 
-    private func changeIcon(toOn: Bool) async {
-        await Task { @MainActor in
-            statusItem?.button?.image = NSImage(
-                systemSymbolName: toOn ? "circle.fill" : "circle",
-                accessibilityDescription: ""
-            )
-        }.value
-    }
-
-    // TODO: loadConfigs from this, maybe need NSMenuDelegate
-    @objc
-    private func vpnMenuTapped() { }
-
-    @objc
-    private func vpnMenuItemTapped(_ sender: NSMenuItem) {
-        guard var vpnConfig = sender.representedObject as? VPNConfiguration else { return }
-
-        Task {
-            do {
-                try await runCommand(
-                    vpnConfig.isConnected ? .stop(vpnConfig.name) : .start(vpnConfig.name)
-                )
-
-                vpnConfig.isConnected.toggle()
-                await changeIcon(toOn: vpnConfig.isConnected)
-                sender.state = vpnConfig.isConnected ? .on : .off
-
-                sender.representedObject = vpnConfig
-            } catch {
-                alertError(error)
+    private func updateVPNItems() {
+        for item in menu.items {
+            guard let id = item.representedObject as? String else { continue }
+            let status = configurations?.first { $0.id == id }?.status ?? .unavailable
+            item.isEnabled = !isSwitching && status.canToggle
+            switch status {
+            case .connected: item.state = .on
+            case .connecting, .disconnecting: item.state = .mixed
+            case .disconnected, .unavailable: item.state = .off
             }
         }
     }
 
-    @objc
-    private func launchAtLogin(_ sender: NSMenuItem) {
-        launchAtLogin.toggle()
-        launchAtLogin(enable: launchAtLogin)
-        launchAtLoginItem.state = launchAtLogin ? .on : .off
-    }
-
-    private func loadVpnConfigs() {
-        Task { @MainActor in
-            do {
-                let commandResult = try await runCommand(.list)
-
-                let vpnConfigsData: [String] = commandResult
-                    .split(separator: "\n")
-                    .filter { $0.lowercased().contains("vpn") }
-                    .map { String($0) }
-
-                vpnConfigs.send(try parseVPNData(vpnConfigsData))
-            } catch {
-                alertError(error)
-            }
+    private func refresh() {
+        guard refreshTask == nil, !isSwitching else { return }
+        refreshTask = Task {
+            await readConfigurations()
+            refreshTask = nil
         }
     }
 
-    private func parseVPNData(_ data: [String]) throws -> [VPNConfiguration] {
-        try data.compactMap { vpnInString in
-            let vpnParams = vpnInString
-                .split(separator: " ")
-                .map { String($0) }
-
-            guard vpnParams.count >= 6 else {
-                throw FormatError.invalidFormat("Invalid VPN configuration: \(vpnInString)")
-            }
-
-            let isConnected = vpnParams[1] == "(Connected)"
-            let uuid = vpnParams[2]
-            let serviceType = vpnParams[3]
-            let name = vpnParams[5]
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-
-            return VPNConfiguration(
-                id: uuid,
-                name: name,
-                isConnected: isConnected,
-                serviceType: serviceType
-            )
-        }
-    }
-
-    // MARK: – System
-
-    @discardableResult
-    private func runCommand(_ command: Command) async throws -> String {
-        try await Task {
-            let process = Process()
-            process.launchPath = "/bin/zsh"
-            process.arguments = ["-c", command.body]
-
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-
-            process.launch()
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-
-            guard let output = String(data: data, encoding: .utf8) else {
-                throw CommandError.executionFailed("Failed to parse output")
-            }
-
-            if process.terminationStatus != 0 {
-                throw CommandError.executionFailed(output)
-            }
-
-            return output
-        }.value
-    }
-
-    private func alertError(_ error: Error, additionInfo: String? = nil) {
-        let alert = NSAlert()
-
-        alert.messageText = error.localizedDescription
-        if let additionInfo {
-            alert.informativeText = additionInfo
-        }
-
-        let _ = alert.runModal()
-    }
-
-    private func launchAtLogin(enable: Bool) {
+    private func readConfigurations() async {
         do {
-            if #available(macOS 13.0, *) {
-                if enable {
-                    try SMAppService.mainApp.register()
-                } else {
-                    try SMAppService.mainApp.unregister()
-                }
+            let latest = try await VPNService.configurations()
+            guard configurations != latest else { return }
+            configurations = latest
+            updateIcon()
+            updateVPNItems()
+        } catch {
+            logger.error("Could not read VPN configurations: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func updateIcon() {
+        let symbol: String
+        let label: String
+        if let configurations {
+            let connected = configurations.contains { $0.status == .connected }
+            symbol = connected ? "circle.fill" : "circle"
+            label = connected ? "VPN connected" : "No VPN connected"
+        } else {
+            symbol = "questionmark.circle"
+            label = "VPN status unavailable"
+        }
+        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+    }
+
+    @objc private func toggleVPN(_ sender: NSMenuItem) {
+        guard !isSwitching, let id = sender.representedObject as? String else { return }
+        let connect = sender.state == .off
+        isSwitching = true
+        updateVPNItems()
+        Task {
+            await refreshTask?.value
+            let failure: Error?
+            do {
+                try await VPNService.setConnected(connect, id: id)
+                failure = nil
+            } catch {
+                failure = error
+            }
+            await readConfigurations()
+            isSwitching = false
+            updateVPNItems()
+            if let failure {
+                showError(connect ? "Could not connect VPN" : "Could not disconnect VPN", error: failure)
+            }
+        }
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        do {
+            let service = SMAppService.mainApp
+            switch service.status {
+            case .enabled: try service.unregister()
+            case .requiresApproval: SMAppService.openSystemSettingsLoginItems()
+            default: try service.register()
             }
         } catch {
-            alertError(error, additionInfo: "Failed to register or unregister for launch at login")
+            showError("Could not change Launch at Login", error: error)
         }
+    }
+
+    private func showError(_ title: String, error: Error) {
+        let alert = NSAlert(error: error)
+        alert.messageText = title
+        alert.informativeText = error.localizedDescription
+        alert.runModal()
     }
 }

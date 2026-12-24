@@ -7,8 +7,8 @@
 ![](https://img.shields.io/badge/macOS-13%2B-green?logo=apple)
 ![](https://img.shields.io/badge/Swift%205.9-FA7343?style=flat&logo=swift&logoColor=white)
 
-## Приложение
+## About VPNMan
 
-Удобная активация готовых конфигураций VPN, вместо использования громоздких клиентов VPN
+Switch between your existing VPN configurations from the macOS menu bar.
 
 ![](img/preview.gif)
